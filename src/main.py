@@ -1,6 +1,7 @@
 import json
 import re
 import sys
+import html
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -8,20 +9,21 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
-# We need read + write access to YouTube playlists.
+
 SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl"]
 
 ROOT = Path(__file__).resolve().parents[1]
 TOKEN_FILE = ROOT / "token.json"
 CREDENTIALS_FILE = ROOT / "credentials.json"
 OUTPUT_DIR = ROOT / "output"
+STATE_FILE = OUTPUT_DIR / "run_state.json"
 
 
 def get_youtube_client():
     """
-    Authenticate the user locally and return an authorized YouTube API client.
-    The first run opens a browser consent screen. Later runs reuse token.json.
+    Authenticate the user and return an authorized YouTube API client.
     """
     creds = None
 
@@ -34,13 +36,25 @@ def get_youtube_client():
         else:
             if not CREDENTIALS_FILE.exists():
                 raise FileNotFoundError(
-                    "credentials.json not found. Download your Desktop OAuth client file "
+                    "credentials.json not found. Download your Desktop OAuth client "
                     "from Google Cloud Console and place it in the repo root."
                 )
+
             flow = InstalledAppFlow.from_client_secrets_file(
                 str(CREDENTIALS_FILE), SCOPES
             )
-            creds = flow.run_local_server(port=0)
+
+            creds = flow.run_local_server(
+                host="localhost",
+                port=8080,
+                open_browser=False,
+                success_message=(
+                    "Authentication complete. You can close this tab and return to PowerShell."
+                ),
+                authorization_prompt_message=(
+                    "\nOpen this URL in your browser and complete login:\n{url}\n"
+                ),
+            )
 
         TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
 
@@ -54,23 +68,24 @@ def extract_playlist_id(url_or_id: str) -> str:
     if "youtube.com" in url_or_id or "youtu.be" in url_or_id:
         parsed = urlparse(url_or_id)
         qs = parse_qs(parsed.query)
+
         if "list" in qs and qs["list"]:
             return qs["list"][0]
-        raise ValueError("Could not find playlist ID in the provided URL.")
+
+        raise ValueError("Could not find a playlist ID in the provided URL.")
+
     return url_or_id.strip()
 
 
 def clean_title(raw: str) -> str:
     """
-    Remove a lot of YouTube title noise so our search queries are cleaner.
+    Strip common YouTube title clutter to improve search quality.
     """
-    text = raw
+    text = html.unescape(raw)
 
-    # Remove bracketed clutter like [Official Video], (Lyrics), etc.
     text = re.sub(r"\[[^\]]*\]", " ", text)
     text = re.sub(r"\([^)]*\)", " ", text)
 
-    # Remove common noisy tags.
     noise_patterns = [
         r"\bofficial\b",
         r"\bvideo\b",
@@ -84,19 +99,18 @@ def clean_title(raw: str) -> str:
         r"\bft\.?\b",
         r"\bmv\b",
     ]
+
     for pattern in noise_patterns:
         text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
 
-    # Strip punctuation noise but keep enough for meaningful titles.
     text = re.sub(r"[|/]+", " ", text)
     text = re.sub(r"\s+", " ", text).strip(" -–—")
-
     return text.strip()
 
 
 def fetch_playlist_items(youtube, playlist_id: str):
     """
-    Get all videos in the source playlist.
+    Read all usable videos from the source playlist.
     """
     items = []
     next_page_token = None
@@ -117,16 +131,15 @@ def fetch_playlist_items(youtube, playlist_id: str):
             snippet = item.get("snippet", {})
             resource = snippet.get("resourceId", {})
             video_id = resource.get("videoId")
-
-            # Skip deleted/private placeholders
             title = snippet.get("title", "")
+
             if not video_id or title in ("Deleted video", "Private video"):
                 continue
 
             items.append(
                 {
                     "source_video_id": video_id,
-                    "source_title": title,
+                    "source_title": html.unescape(title),
                     "clean_title": clean_title(title),
                     "channel_title": snippet.get("videoOwnerChannelTitle")
                     or snippet.get("channelTitle", ""),
@@ -142,12 +155,10 @@ def fetch_playlist_items(youtube, playlist_id: str):
 
 def score_candidate(track_query: str, candidate_title: str, candidate_channel: str) -> int:
     """
-    Very simple scoring. Good enough for v1.
-    We strongly prefer titles that explicitly say instrumental / karaoke / backing track,
-    and we penalise lyric videos, live clips, and shorts.
+    Score a YouTube search result for how likely it is to be a good instrumental match.
     """
-    title = candidate_title.lower()
-    channel = candidate_channel.lower()
+    title = html.unescape(candidate_title).lower()
+    channel = html.unescape(candidate_channel).lower()
     query = track_query.lower()
 
     score = 0
@@ -159,11 +170,11 @@ def score_candidate(track_query: str, candidate_title: str, candidate_channel: s
         "no vocals": 30,
         "minus one": 25,
     }
+
     negatives = {
         "live": -25,
         "lyrics": -30,
         "shorts": -30,
-        "cover": -10,   # mild penalty, because many instrumentals are covers
         "reaction": -40,
         "slowed": -25,
         "reverb": -25,
@@ -178,9 +189,9 @@ def score_candidate(track_query: str, candidate_title: str, candidate_channel: s
         if word in title:
             score += value
 
-    # Reward overlap between cleaned source title words and candidate title.
     query_words = {
-        w for w in re.findall(r"[a-z0-9]+", query)
+        w
+        for w in re.findall(r"[a-z0-9]+", query)
         if len(w) > 2 and w not in {"the", "and", "for", "with"}
     }
     title_words = set(re.findall(r"[a-z0-9]+", title))
@@ -188,17 +199,30 @@ def score_candidate(track_query: str, candidate_title: str, candidate_channel: s
     overlap = len(query_words & title_words)
     score += overlap * 5
 
-    # Small bonus for known karaoke/instrumental channels.
     known_channel_signals = ["karaoke", "instrumental", "backing track"]
     if any(sig in channel for sig in known_channel_signals):
         score += 10
 
+    # Mild penalty for "cover", but not too harsh because some instrumentals are covers
+    if "cover" in title:
+        score -= 10
+
     return score
+
+
+def is_quota_error(error: HttpError) -> bool:
+    """
+    Detect whether a Google API error is a quota exhaustion error.
+    """
+    try:
+        return error.resp.status == 403 and b"quotaExceeded" in error.content
+    except Exception:
+        return False
 
 
 def search_best_instrumental(youtube, track_title: str):
     """
-    Search YouTube for likely instrumental versions and pick the best-scoring result.
+    Search YouTube for likely instrumental versions and choose the highest-scoring result.
     """
     search_query = f"{track_title} instrumental OR karaoke OR backing track"
 
@@ -220,8 +244,8 @@ def search_best_instrumental(youtube, track_title: str):
     for item in response.get("items", []):
         video_id = item["id"]["videoId"]
         snippet = item["snippet"]
-        title = snippet.get("title", "")
-        channel = snippet.get("channelTitle", "")
+        title = html.unescape(snippet.get("title", ""))
+        channel = html.unescape(snippet.get("channelTitle", ""))
         score = score_candidate(track_title, title, channel)
 
         candidates.append(
@@ -239,14 +263,18 @@ def search_best_instrumental(youtube, track_title: str):
     candidates.sort(key=lambda x: x["score"], reverse=True)
     best = candidates[0]
 
-    # Basic safety threshold so we do not dump nonsense into the playlist.
     if best["score"] < 20:
         return None
 
     return best
 
 
-def create_playlist(youtube, title: str, description: str = "", privacy_status: str = "private") -> str:
+def create_playlist(
+    youtube,
+    title: str,
+    description: str = "",
+    privacy_status: str = "private",
+) -> str:
     """
     Create the destination playlist.
     """
@@ -256,8 +284,8 @@ def create_playlist(youtube, title: str, description: str = "", privacy_status: 
             "description": description,
         },
         "status": {
-            "privacyStatus": privacy_status
-        }
+            "privacyStatus": privacy_status,
+        },
     }
 
     response = (
@@ -268,12 +296,13 @@ def create_playlist(youtube, title: str, description: str = "", privacy_status: 
         )
         .execute()
     )
+
     return response["id"]
 
 
 def add_video_to_playlist(youtube, playlist_id: str, video_id: str):
     """
-    Insert a video into the playlist.
+    Add a single video to the destination playlist.
     """
     body = {
         "snippet": {
@@ -281,7 +310,7 @@ def add_video_to_playlist(youtube, playlist_id: str, video_id: str):
             "resourceId": {
                 "kind": "youtube#video",
                 "videoId": video_id,
-            }
+            },
         }
     }
 
@@ -295,21 +324,49 @@ def add_video_to_playlist(youtube, playlist_id: str, video_id: str):
     )
 
 
-def save_report(report: dict, filename: str):
+def ensure_output_dir():
     OUTPUT_DIR.mkdir(exist_ok=True)
+
+
+def load_state():
+    """
+    Load prior run state if it exists.
+    """
+    ensure_output_dir()
+
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+
+    return None
+
+
+def save_state(state: dict):
+    """
+    Persist run state after each processed track.
+    """
+    ensure_output_dir()
+    STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def save_report(report: dict, filename: str):
+    """
+    Save a JSON report for review after the run.
+    """
+    ensure_output_dir()
     path = OUTPUT_DIR / filename
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     return path
 
 
-def run(source_playlist_url_or_id: str, new_playlist_title: str):
-    youtube = get_youtube_client()
+def initialize_or_resume_state(youtube, source_playlist_id: str, new_playlist_title: str, source_items: list):
+    """
+    Resume an existing run if the source playlist matches, otherwise start a fresh one.
+    """
+    state = load_state()
 
-    source_playlist_id = extract_playlist_id(source_playlist_url_or_id)
-    source_items = fetch_playlist_items(youtube, source_playlist_id)
-
-    if not source_items:
-        raise RuntimeError("No usable videos found in the source playlist.")
+    if state and state.get("source_playlist_id") == source_playlist_id:
+        print("\nResuming previous run from saved state.")
+        return state
 
     destination_playlist_id = create_playlist(
         youtube,
@@ -318,53 +375,130 @@ def run(source_playlist_url_or_id: str, new_playlist_title: str):
         privacy_status="private",
     )
 
-    matched = []
-    unmatched = []
-
-    total = len(source_items)
-    for idx, item in enumerate(source_items, start=1):
-        query_title = item["clean_title"] or item["source_title"]
-        print(f"[{idx}/{total}] Searching: {query_title}")
-
-        best = search_best_instrumental(youtube, query_title)
-
-        if best:
-            add_video_to_playlist(youtube, destination_playlist_id, best["video_id"])
-            matched.append(
-                {
-                    "source_title": item["source_title"],
-                    "query_title": query_title,
-                    "matched_video_id": best["video_id"],
-                    "matched_title": best["title"],
-                    "matched_channel": best["channel"],
-                    "score": best["score"],
-                }
-            )
-            print(f"  -> Added: {best['title']} [{best['score']}]")
-        else:
-            unmatched.append(
-                {
-                    "source_title": item["source_title"],
-                    "query_title": query_title,
-                }
-            )
-            print("  -> No confident match found")
-
-    report = {
+    state = {
         "source_playlist_id": source_playlist_id,
         "destination_playlist_id": destination_playlist_id,
-        "matched_count": len(matched),
-        "unmatched_count": len(unmatched),
-        "matched": matched,
-        "unmatched": unmatched,
+        "next_index": 0,
+        "total_tracks": len(source_items),
+        "matched": [],
+        "unmatched": [],
+        "quota_hit": False,
+    }
+
+    save_state(state)
+    print("\nStarted a fresh run.")
+    return state
+
+
+def already_processed_source_titles(state: dict):
+    processed = set()
+    for item in state.get("matched", []):
+        processed.add(item["source_title"])
+    for item in state.get("unmatched", []):
+        processed.add(item["source_title"])
+    return processed
+
+
+def run(source_playlist_url_or_id: str, new_playlist_title: str):
+    """
+    Main orchestration function.
+    """
+    youtube = get_youtube_client()
+
+    source_playlist_id = extract_playlist_id(source_playlist_url_or_id)
+    source_items = fetch_playlist_items(youtube, source_playlist_id)
+
+    if not source_items:
+        raise RuntimeError("No usable videos found in the source playlist.")
+
+    state = initialize_or_resume_state(
+        youtube,
+        source_playlist_id=source_playlist_id,
+        new_playlist_title=new_playlist_title,
+        source_items=source_items,
+    )
+
+    destination_playlist_id = state["destination_playlist_id"]
+    processed_titles = already_processed_source_titles(state)
+
+    total = len(source_items)
+    start_index = state.get("next_index", 0)
+
+    for idx in range(start_index, total):
+        item = source_items[idx]
+
+        # Secondary protection against accidental duplicates
+        if item["source_title"] in processed_titles:
+            state["next_index"] = idx + 1
+            save_state(state)
+            continue
+
+        query_title = item["clean_title"] or item["source_title"]
+        print(f"[{idx + 1}/{total}] Searching: {query_title}")
+
+        try:
+            best = search_best_instrumental(youtube, query_title)
+
+            if best:
+                add_video_to_playlist(youtube, destination_playlist_id, best["video_id"])
+
+                state["matched"].append(
+                    {
+                        "source_title": item["source_title"],
+                        "query_title": query_title,
+                        "matched_video_id": best["video_id"],
+                        "matched_title": best["title"],
+                        "matched_channel": best["channel"],
+                        "score": best["score"],
+                    }
+                )
+
+                print(f"  -> Added: {best['title']} [{best['score']}]")
+            else:
+                state["unmatched"].append(
+                    {
+                        "source_title": item["source_title"],
+                        "query_title": query_title,
+                    }
+                )
+
+                print("  -> No confident match found")
+
+            state["next_index"] = idx + 1
+            state["quota_hit"] = False
+            save_state(state)
+
+        except HttpError as error:
+            if is_quota_error(error):
+                state["quota_hit"] = True
+                save_state(state)
+
+                print("\nQuota exceeded for today.")
+                print(f"Saved progress. Re-run tomorrow to continue from track {idx + 1}.")
+                break
+
+            raise
+
+    report = {
+        "source_playlist_id": state["source_playlist_id"],
+        "destination_playlist_id": state["destination_playlist_id"],
+        "matched_count": len(state["matched"]),
+        "unmatched_count": len(state["unmatched"]),
+        "next_index": state["next_index"],
+        "total_tracks": state["total_tracks"],
+        "quota_hit": state["quota_hit"],
+        "matched": state["matched"],
+        "unmatched": state["unmatched"],
     }
 
     report_path = save_report(report, "last_run_report.json")
 
-    print("\nDone.")
-    print(f"Destination playlist ID: {destination_playlist_id}")
-    print(f"Matched: {len(matched)}")
-    print(f"Unmatched: {len(unmatched)}")
+    print("\nRun summary:")
+    print(f"Destination playlist ID: {state['destination_playlist_id']}")
+    print(f"Matched so far: {len(state['matched'])}")
+    print(f"Unmatched so far: {len(state['unmatched'])}")
+    print(f"Next index: {state['next_index']} / {state['total_tracks']}")
+    print(f"Quota hit: {state['quota_hit']}")
     print(f"Report saved to: {report_path}")
 
 
