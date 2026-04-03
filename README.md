@@ -1,4 +1,4 @@
-# Playlist Instrumentalizer
+# MyPlay (Playlist instrumentalizer)
 
 MyPlay is a small personal project built to make local audio files easier to work with, in a world where ownership is becoming a fading relic of the past I believe in power being handed back to the consumer wherever possible.
 
